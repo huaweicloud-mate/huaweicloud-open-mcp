@@ -13,6 +13,7 @@ import jsonschema
 
 from apie.api_location import ApiLocation
 from common.auth.credentials import Credentials
+from common.controls import drop_controls
 from common.types import ClientResponse, ExecuteResult, ExtractInfo, SpillInfo
 
 from .extract import ExtractSpec, apply_extract
@@ -417,7 +418,9 @@ def build_request(op: dict[str, Any], path: str, params: dict[str, Any],
     返回 (filled_path, query, body, headers, error)。error 为描述字符串或 None。
     路径参数语义（含 project_id 填充）由 _path_param_values 提供，此处仅守卫。
     """
-    params = dict(params or {})
+    # 控制键剥离（controls 单一真值源）：本 sink 是 real/mock 出网前的咽喉点，
+    # 任何已登记控制键（_status_code/_number/_presign* 等）一律不进 query/body。
+    params = dict(drop_controls(params))
     path_values, missing = _path_param_values(path, params, credentials)
     if missing is not None:
         return None, {}, None, {}, \

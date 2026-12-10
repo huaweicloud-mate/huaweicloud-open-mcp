@@ -854,6 +854,20 @@ def test_presign_put_no_head_even_with_client():
     assert "expected_size" not in out["presign"]
 
 
+def test_presign_head_precheck_query_excludes_control_keys():
+    """回归红线（controls 单一真值源）：`_presign`/`_presign_expires`/
+    `_presign_content_type` 一律不进 HEAD 预检 query，也不进签发 URL。"""
+    fake = _FakeObsClient({"status": 200, "headers": {}, "body": None})
+    out = _presign_call(client=fake, params={
+        "bucket_name": "b", "object_key": "o", "_presign": True,
+        "_presign_expires": 600, "_presign_content_type": "text/plain"})
+    assert out["ok"] is True
+    assert fake.captured["query"] == {}
+    url = out["presign"]["url"]
+    assert "_presign" not in url and "_presign_expires" not in url
+    assert "_presign_content_type" not in url
+
+
 def test_presign_head_versionid_passthrough():
     fake = _FakeObsClient({"status": 200,
                            "headers": {"Content-Length": "5", "ETag": "e"},
