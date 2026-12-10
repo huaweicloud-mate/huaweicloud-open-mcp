@@ -15,6 +15,7 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
+from common.controls import CONTROL_KEYS
 from common.http import open_with_retry, parse_body
 from common.types import ClientResponse
 
@@ -28,7 +29,8 @@ def split_passthrough_params(params: Mapping[str, Any] | None
                              ) -> tuple[list[tuple[str, str]], dict[str, Any] | None]:
     """passthrough 编码：(query 对列表, JSON body 或 None)。
 
-    - `_` 前缀控制键（_status_code/_number/_presign* 等）剥离；
+    - 已登记控制键（_status_code/_number/_presign* 等，见 common.controls 注册表）
+      剥离——注册表判定取代 `_` 前缀通杀，编码行为逐字节不变；
     - params["body"] 为 mapping 时作为 JSON body，不进 query；
     - 标量编码对齐 real 模式 HttpClient（bool → str(v).lower()，其余 str()）；
       扁平 dict/list → JSON 串。
@@ -38,7 +40,7 @@ def split_passthrough_params(params: Mapping[str, Any] | None
     query: list[tuple[str, str]] = []
     body: dict[str, Any] | None = None
     for key, value in params.items():
-        if key.startswith("_"):
+        if key in CONTROL_KEYS:
             continue
         if key == "body" and isinstance(value, Mapping):
             body = dict(value)
