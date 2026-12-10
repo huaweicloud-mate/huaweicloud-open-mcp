@@ -21,6 +21,7 @@ from apie.metadata_corrections import CorrectionsProvider, MetadataCorrections
 from common.audit import AuditSink
 from common.audit import audited as _audited
 from common.auth.credentials import Credentials
+from common.controls import CONTROL_KEYS, unknown_controls
 from common.elicit import DenialOffer
 from common.hotconf import HotFile
 from common.types import (
@@ -509,6 +510,8 @@ class ToolService:
         （控制键在 dispatch 前剥离，不进入 query/body）。
         _jsonpath：body JSONPath 投影（S24），控制键同样 dispatch 前剥离；
         语法错误 fail-closed（不触网、不烧 once 授权），全命中替换 body。
+        控制键注册表见 common.controls：未登记 `_` 键入口拒绝；sink 处再按注册表
+        统一剥离（real/obs/presign 三条出网路径）。
         """
         if (api or "").strip() == "manage_policy":
             return {"ok": False, "reason": (
@@ -519,10 +522,23 @@ class ToolService:
         # 绑定），后续一切变更（_spill/_jsonpath 剥离、declared default 填充）
         # 均落在本拷贝上——移除该行会污染审计 NDJSON。
         params = dict(params or {})
+        # 控制键入口门（controls 单一真值源）：未登记 `_` 键 fail-closed 结构化拒绝——
+        # 静默剥离会让拼错的 `_presign_expire` 退化为 900s 默认值（静默错结果更贵）。
+        # 位置：拷贝后、控制键消费前；拒绝不触网、不烧 once 授权。
+        unknown = unknown_controls(params)
+        if unknown:
+            logger.warning("execute %s:%s region=%s controls=reject unknown=%s",
+                           product, api, region, unknown)
+            return {"ok": False, "reason": (
+                f"未知控制键 {', '.join(unknown)}（已登记控制键："
+                f"{', '.join(sorted(CONTROL_KEYS))}）")}
         spill_cfg = self.config.spill
         if params.pop("_spill", None) is False:
             spill_cfg = None
         jp_raw = params.pop("_jsonpath", None)
+        # `_presign` 读值即 pop：本键只决定入口分支走向，任何 lane 都不该把它带到
+        # sink（曾实测骑进 GetObject 预签发 HEAD 预检 query）。
+        presign_raw = params.pop("_presign", None)
         mode = "mock" if self.config.mock else "real"
         policy_err = self._check_policy(product, api)
         if policy_err:
@@ -551,7 +567,7 @@ class ToolService:
         lane = "mock" if self.config.mock else ("obs" if is_obs_op else "real")
 
         # 预签发分支：OBS 专用，gateway 只签名不搬运字节；先于主分流
-        if params.get("_presign"):
+        if presign_raw:
             if not is_obs_op:
                 return {"ok": False,
                         "reason": "_presign 仅支持 OBS 产品（其余服务无预签发语义）"}

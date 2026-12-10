@@ -313,6 +313,25 @@ def test_execute_real_routes_with_signing():
     assert query == {"limit": 1}
 
 
+def test_execute_real_strips_every_control_key_from_query():
+    """回归红线（controls 单一真值源）：任何已登记控制键都不进真实签名 query。
+
+    覆盖历史实测泄漏（`_status_code`/`_number` 曾进签名 query）与跨 lane 键
+    （`_presign_expires`/`_presign_content_type` 在 real lane 同样不得出网）。
+    """
+    store = _prep_store(products=False, apis=False)
+    http_client = StubHttpClient()
+    cred = Credentials(ak="AK", sk="SK", project_id="proj123")
+    service = ToolService(store=store, config=ServiceConfig(
+        policy_rules=_policy("ECS:*=allow"),
+        credentials=cred, http_client_factory=lambda: http_client))
+    out = service.execute_api("ECS", "ListServersDetails", params={
+        "limit": 1, "_status_code": 200, "_number": 3,
+        "_presign_expires": 300, "_presign_content_type": "text/plain"})
+    assert out["ok"] is True
+    assert http_client.calls[0][3] == {"limit": 1}
+
+
 def _prep_obs_store():
     store = MemoryStore()
     store.set_products(FIXTURE_GROUPS)

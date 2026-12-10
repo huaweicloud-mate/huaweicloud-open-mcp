@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 from common import http as common_http
 from common.auth.credentials import Credentials
+from common.controls import drop_controls
 from common.types import ClientResponse, ExecuteResult, PresignInfo
 
 from . import execute
@@ -220,7 +221,9 @@ def build_obs_request(op: dict[str, Any], path: str,
     媒体分流：body 为 dict/list 时按 op consumes 分 JSON / XML；
     非结构化字符串按原文 octet-stream 发送。大文件上传走 _presign 预签发 URL（客户端直传）。
     """
-    params = dict(params or {})
+    # 控制键剥离（controls 单一真值源）：OBS sink 覆盖 obs 与 presign 两条路径，
+    # 含 GetObject 预签发前的 HEAD 预检 query——控制键一律不出网。
+    params = dict(drop_controls(params))
     declared = {p.get("name"): p for p in (op.get("parameters") or [])
                 if isinstance(p, dict) and p.get("name")}
     media = _media_type(op, doc)
