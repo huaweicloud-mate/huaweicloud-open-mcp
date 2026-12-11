@@ -300,6 +300,11 @@ class PolicyStore:
         """当前活跃桶（可能为空列表替身；不创建桶——读路径零分配）。"""
         return self._overlay.get(key, [])
 
+    def _effective_rules(self, key: str | None) -> tuple[safety_policy.PolicyRule, ...]:
+        """生效规则 = 当前会话桶 overlay（插入序）++ 文件规则（单一组合点；
+        rules 的返回域与 authorize 的评估域经同一表达式保证同构）。"""
+        return tuple(entry.rule for entry in self._bucket_entries(key)) + self._rules
+
     def _touch(self, key: str | None, now: float) -> None:
         """会话心跳（仅非 None 键；桶存在才有台账）。"""
         if key is not None and key in self._sessions:
@@ -346,6 +351,63 @@ class PolicyStore:
         else:
             self._sessions[key].last_seen = now
 
+    def _ensure_bucket(self, key: str | None) -> list[_OverlayEntry]:
+        """取当前会话桶，缺失则创建（含桶数 cap 腾位，LRU 淘汰）；返回活跃桶。
+
+        None 桶（stdio 命名空间）构造即存在、永不被 GC，调用时恒命中。
+        """
+        bucket = self._overlay.get(key)
+        if bucket is not None:
+            return bucket
+        if key is not None and len(self._sessions) >= MAX_SESSION_BUCKETS:
+            self._prune_sessions()
+            excess = len(self._sessions) - MAX_SESSION_BUCKETS + 1
+            if excess > 0:                     # cap 强约束：为新桶腾位（LRU 淘汰）
+                self._evict_lru(excess)
+        bucket = []
+        self._overlay[key] = bucket
+        if key is not None:
+            self._new_session_meta(key, self._time_fn())
+        return bucket
+
+    def _session_view(self) -> tuple[str | None, list[_OverlayEntry] | None]:
+        """读族会话簿记缝（rules/remove_rule/remove_rules/list_rules/authorize
+        的锁内前导码，A×5 收拢于此）：refresh → 当前会话键 → 活跃桶。
+
+        get 不创建（读路径零分配）；桶存在才剪枝到期 temporary 规则并记
+        心跳；随后会话桶三重 GC。返回 (key, bucket)，bucket=None 即该会话
+        尚无桶（None 桶恒在，stdio 单会话语义不变）。GC 可摘除刚 touch 过
+        的桶（绝对年龄上限），返回的 bucket 可能已不在 _overlay——与收拢前
+        逐字一致；调用方需桶内真值时经 _bucket_entries 重取。
+        """
+        self._refresh()
+        key = self._current_key()
+        bucket = self._overlay.get(key)
+        if bucket is not None:
+            self._prune_expired(bucket)
+            self._touch(key, self._time_fn())
+        self._prune_sessions()
+        return key, bucket
+
+    def _ensure_session(self) -> list[_OverlayEntry] | None:
+        """写族会话簿记缝（_add_overlay/_add_overlay_batch 的锁内前导码，
+        B×2 收拢于此）：prune_sessions 前置 → strict 拒绝 → ensure 桶。
+
+        与 _session_view 的形状差异显式承载于名：读族 get 不创建、带
+        refresh、GC 后置；写族 GC 前置（先回收再建新桶）、无 refresh。
+        strict_sessions 且无会话键时返回 None（I2 fail-closed；拒绝信封
+        由调用方按单条/批量形状自组）；否则返回经 _ensure_bucket 取/建
+        并剪枝+心跳后的活跃桶。
+        """
+        self._prune_sessions()
+        key = self._current_key()
+        if self._strict and key is None:
+            return None
+        bucket = self._ensure_bucket(key)
+        self._prune_expired(bucket)
+        self._touch(key, self._time_fn())
+        return bucket
+
     # ---------- 对外接口 ----------
 
     def rules(self) -> tuple[safety_policy.PolicyRule, ...]:
@@ -354,15 +416,8 @@ class PolicyStore:
         触发热重载检查与三重 GC。未配置路径返回空元组（红线：未配置即全拒）。
         """
         with self._lock:
-            self._refresh()
-            key = self._current_key()
-            bucket = self._overlay.get(key)
-            if bucket is not None:
-                self._prune_expired(bucket)
-                self._touch(key, self._time_fn())
-            self._prune_sessions()
-            overlay = tuple(entry.rule for entry in self._bucket_entries(key))
-            return overlay + self._rules
+            key, _ = self._session_view()
+            return self._effective_rules(key)
 
     def text(self) -> str:
         """当前生效策略全文（含注释，按当前磁盘格式渲染；仅文件规则）。
@@ -426,38 +481,15 @@ class PolicyStore:
             logger.info("policy add_rule %s scope=permanent -> ok", line.strip())
             return MutationResult(ok=True, scope="permanent")
 
-    def _ensure_bucket(self, key: str | None) -> list[_OverlayEntry]:
-        """取当前会话桶，缺失则创建（含桶数 cap 腾位，LRU 淘汰）；返回活跃桶。
-
-        None 桶（stdio 命名空间）构造即存在、永不被 GC，调用时恒命中。
-        """
-        bucket = self._overlay.get(key)
-        if bucket is not None:
-            return bucket
-        if key is not None and len(self._sessions) >= MAX_SESSION_BUCKETS:
-            self._prune_sessions()
-            excess = len(self._sessions) - MAX_SESSION_BUCKETS + 1
-            if excess > 0:                     # cap 强约束：为新桶腾位（LRU 淘汰）
-                self._evict_lru(excess)
-        bucket = []
-        self._overlay[key] = bucket
-        if key is not None:
-            self._new_session_meta(key, self._time_fn())
-        return bucket
-
     def _add_overlay(self, line: str, rule: safety_policy.PolicyRule,
                      scope: str, ttl_seconds: int | None) -> MutationResult:
         with self._lock:
-            self._prune_sessions()
-            key = self._current_key()
-            if self._strict and key is None:
+            bucket = self._ensure_session()
+            if bucket is None:
                 logger.info("policy add_rule %s scope=%s -> deny（无会话键，strict_sessions）",
                             line.strip(), scope)
                 return MutationResult(ok=False, scope=scope,
                                       reason=_STRICT_REASON.format(scope=scope))
-            bucket = self._ensure_bucket(key)
-            self._prune_expired(bucket)
-            self._touch(key, self._time_fn())
             if _absorbed_by(bucket, rule, scope):
                 return MutationResult(ok=True, scope=scope, reason="规则已存在")
             expire_at = ((self._time_fn() + (ttl_seconds if ttl_seconds is not None
@@ -557,17 +589,13 @@ class PolicyStore:
                            rules: list[safety_policy.PolicyRule],
                            scope: str, ttl_seconds: int | None) -> BatchMutationResult:
         with self._lock:
-            self._prune_sessions()
-            key = self._current_key()
-            if self._strict and key is None:
+            bucket = self._ensure_session()
+            if bucket is None:
                 logger.info("policy add_rules %d 条 scope=%s -> deny（无会话键，"
                             "strict_sessions）", len(texts), scope)
                 return BatchMutationResult(
                     results=(), scope=scope,
                     reason=_STRICT_REASON.format(scope=scope))
-            bucket = self._ensure_bucket(key)
-            self._prune_expired(bucket)
-            self._touch(key, self._time_fn())
             expire_at = ((self._time_fn() + (ttl_seconds if ttl_seconds is not None
                                              else DEFAULT_TTL_SECONDS))
                          if scope == "temporary" else None)
@@ -600,13 +628,7 @@ class PolicyStore:
         except ValueError as exc:
             return MutationResult(ok=False, reason=f"规则格式非法：{exc}")
         with self._lock:
-            self._refresh()
-            key = self._current_key()
-            bucket = self._overlay.get(key)
-            if bucket is not None:
-                self._prune_expired(bucket)
-                self._touch(key, self._time_fn())
-            self._prune_sessions()
+            key, bucket = self._session_view()
             target = _rule_key(rule)
             if bucket is not None:
                 for i, entry in enumerate(bucket):
@@ -643,13 +665,7 @@ class PolicyStore:
         if not lines:
             return BatchMutationResult(results=(), reason="批量为空（至少提供一条规则文本）")
         with self._lock:
-            self._refresh()
-            key = self._current_key()
-            bucket = self._overlay.get(key)
-            if bucket is not None:
-                self._prune_expired(bucket)
-                self._touch(key, self._time_fn())
-            self._prune_sessions()
+            key, bucket = self._session_view()
             new_entries = list(self._entries)
             results: list[MutationResult] = []
             for line in lines:
@@ -694,13 +710,7 @@ class PolicyStore:
         其余 None。未配置路径返回空列表。
         """
         with self._lock:
-            self._refresh()
-            key = self._current_key()
-            bucket = self._overlay.get(key)
-            if bucket is not None:
-                self._prune_expired(bucket)
-                self._touch(key, self._time_fn())
-            self._prune_sessions()
+            key, _ = self._session_view()
             now = self._time_fn()
             infos: list[RuleInfo] = []
             for entry in self._bucket_entries(key):
@@ -730,15 +740,8 @@ class PolicyStore:
         if self.path is None:
             return safety_policy.check(None, product, api)
         with self._lock:
-            self._refresh()
-            key = self._current_key()
-            bucket = self._overlay.get(key)
-            if bucket is not None:
-                self._prune_expired(bucket)
-                self._touch(key, self._time_fn())
-            self._prune_sessions()
-            rules = (tuple(entry.rule for entry in self._bucket_entries(key))
-                     + self._rules)
+            key, _ = self._session_view()
+            rules = self._effective_rules(key)
             hit = safety_policy.match_first(rules, product, api)
             if hit is None or not hit.allow:
                 return safety_policy.check(rules, product, api)
