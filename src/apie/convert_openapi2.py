@@ -10,6 +10,9 @@ import re
 from dataclasses import dataclass
 from typing import Any, cast
 
+from common.supplied_headers import AUTH_HEADER_NAMES as AUTH_HEADER_NAMES
+from common.supplied_headers import is_auth_header, is_gateway_supplied_header
+
 from .schema_normalize import normalize_doc
 
 logger = logging.getLogger("apie.convert_openapi2")
@@ -72,12 +75,10 @@ def oas2_parameter(param: Any) -> Any:
     return {k: v for k, v in p.items() if k in PARAM_ALLOWED or k.startswith("x-")}
 
 
-# 网关供给头（2026-09 起）：real lane 对全部请求 setdefault Content-Type，
-# required=true 的 CT 参数经 $ref 解析 inline 化后会造成系统性 validate 误拒
-# （validate_params 只豁免认证头）。ref 形态的 CT 维持历史语义（去重时代
-# 被吞掉、不可见不校验）——解析期直接丢弃；inline 形态的 CT 一律不动。
-# 认证头不在名单：ref 解析后由 demote_auth_headers 统一降级。
-_GATEWAY_SUPPLIED_HEADERS = frozenset({"content-type"})
+# 网关供给头（2026-09 起）：real lane 对全部请求 setdefault Content-Type。
+# ref 形态维持历史语义（去重时代被吞掉、不可见不校验）——解析期直接丢弃；
+# inline 形态不删除，只由 demote_gateway_supplied_headers 降级 required。
+# 认证头不在该名单：ref 解析后由 demote_auth_headers 统一降级。
 
 
 def _resolve_param_ref(param: Any, doc_params: dict[str, Any]) -> Any:
@@ -98,7 +99,7 @@ def _resolve_param_ref(param: Any, doc_params: dict[str, Any]) -> Any:
         return param
     resolved = copy.deepcopy(target)
     if (resolved.get("in") == "header"
-            and str(resolved.get("name", "")).casefold() in _GATEWAY_SUPPLIED_HEADERS):
+            and is_gateway_supplied_header(resolved.get("name"))):
         return None
     return resolved
 
@@ -379,15 +380,6 @@ def finalize(doc: dict[str, Any]) -> dict[str, Any]:
     return doc
 
 
-# 认证相关 header（2026-09 起，大小写不敏感）：本网关认证恒由 AK/SK 签名层供给
-# （SDK-HMAC-SHA256 生成 Authorization + X-Security-Token），元数据「认证头必填」
-# 在内部契约里恒为假——实测语料 casing 混乱（x-auth-token 小写 869 处/混合 19 处，
-# required=true 的认证头参数 doc-global 2,864 + op 级 698+103+6,428 处），
-# 转换时统一把 required 降级为 false（get_api 展示与 execute 校验同源一致）。
-# 豁免名单（AuthDemotePolicy.exempt）覆盖个别确需 token 的 API：名单内元数据保持原样。
-AUTH_HEADER_NAMES = frozenset({"x-auth-token", "x-security-token", "authorization"})
-
-
 @dataclass(frozen=True)
 class AuthDemotePolicy:
     """认证头 required 降级策略（启动期常量，随配置线程进 convert_api）。
@@ -439,7 +431,36 @@ def demote_auth_headers(doc: dict[str, Any], product: str, api: str,
         if p.get("in") != "header":
             continue
         name = p.get("name")
-        if (isinstance(name, str) and name.casefold() in AUTH_HEADER_NAMES
+        if is_auth_header(name) and p.get("required"):
+            p["required"] = False
+    return doc
+
+
+def demote_gateway_supplied_headers(doc: dict[str, Any]) -> dict[str, Any]:
+    """网关供给头 required 降级（幂等 in-place）。
+
+    Content-Type 由 real lane 恒供给；inline 形仅降 required，不删除参数。
+    ref 形已在 _resolve_param_ref 中按历史语义丢弃。该降级独立于认证头
+    策略 AuthDemotePolicy。
+    """
+    groups: list[dict[str, Any]] = []
+    params = doc.get("parameters")
+    if isinstance(params, dict):
+        groups.extend(p for p in params.values() if isinstance(p, dict))
+    elif isinstance(params, list):
+        groups.extend(p for p in params if isinstance(p, dict))
+    for path_item in (doc.get("paths") or {}).values():
+        if not isinstance(path_item, dict):
+            continue
+        groups.extend(p for p in (path_item.get("parameters") or [])
+                      if isinstance(p, dict))
+        for op in path_item.values():
+            if isinstance(op, dict):
+                groups.extend(p for p in (op.get("parameters") or [])
+                              if isinstance(p, dict))
+    for p in groups:
+        if (p.get("in") == "header"
+                and is_gateway_supplied_header(p.get("name"))
                 and p.get("required")):
             p["required"] = False
     return doc
@@ -463,6 +484,7 @@ def convert_api(api: dict[str, Any], *,
     product = api.get("product_short") or ""
     name = api.get("name") or ""
     doc = demote_auth_headers(doc, product, name, auth_demote)
+    doc = demote_gateway_supplied_headers(doc)
     doc = _complete_path_params(doc)
     doc = convert_ref(doc, doc)
     # 终端 schema 归一（单一 owner）：替换旧 clean_schema + fix_schema_type
