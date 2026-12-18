@@ -784,6 +784,68 @@ def test_convert_api_gold_functiongraph_invoke_function():
     assert "function_urn" in out_names and "Content-Type" not in out_names
 
 
+# ---------- 网关供给头：inline required 降级与共享清单 ----------
+
+def _lts_create_access_config_raw():
+    with open(_fixture("lts_create_access_config_detail.json"), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def test_convert_api_demotes_inline_gateway_content_type():
+    """原始 Explorer inline CT required=true 转换后降为 false，不是删除。"""
+    doc = conv.convert_api(_lts_create_access_config_raw())
+    op = doc["paths"]["/v3/{project_id}/lts/access-config"]["post"]
+    ct = next(p for p in op["parameters"] if p.get("name") == "Content-Type")
+    assert ct["in"] == "header"
+    assert ct["required"] is False
+
+
+def test_gateway_content_type_demote_ignores_auth_demote_switch():
+    """CT 由网关恒供给；auth demote 关闭只保留认证头元数据，不改变 CT 语义。"""
+    doc = conv.convert_api(_lts_create_access_config_raw(),
+                           auth_demote=conv.AuthDemotePolicy(enabled=False))
+    op = doc["paths"]["/v3/{project_id}/lts/access-config"]["post"]
+    by_name = {p["name"]: p for p in op["parameters"] if p.get("in") == "header"}
+    assert by_name["X-Auth-Token"]["required"] is True
+    assert by_name["Content-Type"]["required"] is False
+
+
+def test_convert_reexports_shared_auth_header_names():
+    from common import supplied_headers
+
+    assert conv.AUTH_HEADER_NAMES is supplied_headers.AUTH_HEADER_NAMES
+
+
+def test_demote_gateway_supplied_headers_all_levels_and_casings():
+    doc = {
+        "parameters": {
+            "A": {"name": "Content-Type", "in": "header", "required": True},
+            "Keep": {"name": "X-Trace", "in": "header", "required": True},
+        },
+        "paths": {
+            "/x": {
+                "parameters": [
+                    {"name": "content-type", "in": "header", "required": True},
+                ],
+                "post": {
+                    "parameters": [
+                        {"name": "CONTENT-TYPE", "in": "header", "required": True},
+                        {"name": "X-Keep", "in": "header", "required": True},
+                    ],
+                    "responses": {"200": {"description": "OK"}},
+                },
+            }
+        },
+    }
+    conv.demote_gateway_supplied_headers(doc)
+    assert doc["parameters"]["A"]["required"] is False
+    assert doc["parameters"]["Keep"]["required"] is True
+    assert doc["paths"]["/x"]["parameters"][0]["required"] is False
+    op_params = doc["paths"]["/x"]["post"]["parameters"]
+    assert op_params[0]["required"] is False
+    assert op_params[1]["required"] is True
+
+
 # ---------- 路径占位符声明补全（_complete_path_params 内缝） ----------
 
 def _gap_doc():

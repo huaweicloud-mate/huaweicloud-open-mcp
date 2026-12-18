@@ -13,6 +13,7 @@ import jsonschema
 
 from apie.api_location import ApiLocation
 from common.auth.credentials import Credentials
+from common.supplied_headers import is_supplied_header
 from common.types import ClientResponse, ExecuteResult, ExtractInfo, SpillInfo
 
 from .extract import ExtractSpec, apply_extract
@@ -29,16 +30,6 @@ _TYPE_CHECKS: dict[str, Callable[[Any], bool]] = {
     "boolean": lambda v: isinstance(v, bool),
     "string": lambda v: isinstance(v, str),
 }
-
-# 认证相关 header——由签名层自动注入（AK/SK 签名生成 Authorization +
-# X-Security-Token；token 认证生成 X-Auth-Token），不要求用户传入。
-# 匹配大小写不敏感（HTTP 头语义本就如此）：元数据 casing 混乱——x-auth-token
-# 小写 869 处、X-Auth-token/x-Auth-Token 混合 19 处，精确匹配曾误拒 698 个 API op。
-_AUTH_HEADERS = frozenset({
-    "x-auth-token",
-    "x-security-token",
-    "authorization",
-})
 
 # declared default 自动填充 deny 名单（P1，2026-09 起）：(product, api, param)
 # 键 casefold 归一。语料审计（17,963 接口，GET 档 99 个 required+default 候选）
@@ -342,9 +333,9 @@ def validate_params(doc: dict[str, Any], path: str, op: dict[str, Any],
     返回 None=放行；否则返回可操作错误描述（agent 可据此自纠）。
     口径：只校验文档声明了的参数（未声明宽容透传）；`_` 前缀控制键天然跳过；
     标量类型严格（integer/number/boolean 不接受字符串形式，bool 混入数值显式
-    排除）；header 协议即字符串故只查必填不查类型，但认证 header
-    （x-auth-token/x-security-token/authorization，大小写不敏感）由签名层自动
-    注入故跳过——豁免名单（AuthDemotePolicy）只影响元数据归一，不影响本校验层；
+    排除）；header 协议即字符串故只查必填不查类型，但认证头与网关供给头
+    （Content-Type，大小写不敏感）由网关自动注入故跳过——认证头豁免名单
+    （AuthDemotePolicy）只影响元数据归一，不影响本校验层；
     body 用 jsonschema（Draft4 + doc.definitions resolver）校验，但 **allOf 组合
     与不可编译 pattern 均不强制**（见 `_validation_view`：Explorer 组合不可靠会
     误拒官方示例；PCRE 方言 pattern 在 Python re 下编译期抛错）。
@@ -364,7 +355,7 @@ def validate_params(doc: dict[str, Any], path: str, op: dict[str, Any],
         value = params.get(name)
         if pin == "path":
             continue
-        if pin == "header" and name.casefold() in _AUTH_HEADERS:
+        if pin == "header" and is_supplied_header(name):
             continue
         if pin == "body":
             if isinstance(p.get("schema"), dict) and body_schema is None:
