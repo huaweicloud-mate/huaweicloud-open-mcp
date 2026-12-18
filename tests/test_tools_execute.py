@@ -687,6 +687,55 @@ def test_validate_params_enum_of_dicts_not_mutated():
 
 _PATTERN_FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "fixtures", "pattern_dialect_raw.json")
+_LTS_CREATE_ACCESS_CONFIG_FIXTURE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "fixtures",
+    "lts_create_access_config_detail.json")
+
+
+def _lts_create_access_config_location():
+    import copy
+
+    from apie.doc_compose import compose_doc
+    from apie.metadata_corrections import MetadataCorrections
+
+    with open(_LTS_CREATE_ACCESS_CONFIG_FIXTURE, encoding="utf-8") as f:
+        raw = json.load(f)
+    doc = compose_doc(
+        raw, product="LTS", api="CreateAccessConfig", auth_demote=None,
+        corrections=MetadataCorrections.empty())
+    loc = ApiLocation.find(doc, "CreateAccessConfig")
+    body = copy.deepcopy(loc.op.get("x-request-examples-2")) if loc is not None else None
+    if body is not None:
+        detail = body["access_config_detail"]
+        detail["stdout"] = False
+        detail["stderr"] = False
+        body["binary_collect"] = False
+        body["log_split"] = False
+    return loc, body
+
+
+def test_lts_inline_content_type_fixture_validates_without_caller_header():
+    """独立真值：原始 LTS CreateAccessConfig inline CT required=true 不误拒。"""
+    loc, body = _lts_create_access_config_location()
+    assert loc is not None
+    assert body is not None
+    assert execute.validate_params(
+        loc.doc, loc.path, loc.op, {"project_id": "p", "body": body}, None) is None
+
+
+def test_lts_missing_body_error_is_not_reported_as_content_type():
+    """Content-Type 已豁免；真实必填 body 仍由校验层正常拒绝。"""
+    loc, _ = _lts_create_access_config_location()
+    assert loc is not None
+    err = execute.validate_params(
+        loc.doc, loc.path, loc.op, {"project_id": "p"}, None)
+    assert err == "缺少必填 body 参数（get_api 可查请求体定义）"
+
+
+@pytest.mark.parametrize("name", ["Content-Type", "content-type", "CONTENT-TYPE"])
+def test_validate_params_gateway_supplied_header_skipped_case_insensitive(name):
+    op = _op({"name": name, "in": "header", "type": "string", "required": True})
+    assert execute.validate_params({}, "/x", op, {}, None) is None
 
 
 def test_pattern_dialect_fixture_no_crash_and_display_preserved():

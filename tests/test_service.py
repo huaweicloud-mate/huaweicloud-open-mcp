@@ -182,6 +182,36 @@ def test_load_api_doc_auth_demote_disabled(monkeypatch):
     assert required is True
 
 
+def test_load_api_doc_inline_gateway_header_demoted_with_cache(monkeypatch):
+    """服务装配：auth demote 关闭时认证头保持，网关供给 CT 仍降级并缓存。"""
+    import copy
+
+    from apie import explorer
+    from apie.convert_openapi2 import AuthDemotePolicy
+
+    fixture = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures",
+                           "lts_create_access_config_detail.json")
+    with open(fixture, encoding="utf-8") as f:
+        raw = json.load(f)
+    monkeypatch.setattr(explorer, "fetch_detail",
+                        lambda product, api, region: copy.deepcopy(raw))
+    svc = ToolService(config=ServiceConfig(
+        auth_demote=AuthDemotePolicy(enabled=False)))
+
+    first = svc.load_api_doc("LTS", "CreateAccessConfig", "cn-north-4")
+    second = svc.load_api_doc("LTS", "CreateAccessConfig", "cn-north-4")
+    assert first is not None and second is first
+    by_name = {p["name"]: p for p in first.op["parameters"]
+               if p.get("in") == "header"}
+    assert by_name["X-Auth-Token"]["required"] is True
+    assert by_name["Content-Type"]["required"] is False
+
+    detail = svc.get_api("LTS", "CreateAccessConfig", "cn-north-4")
+    shown = {p["name"]: p for p in detail["parameters"]
+             if p.get("in") == "header"}
+    assert shown["Content-Type"]["required"] is False
+
+
 def test_metadata_tools_are_logged(caplog):
     import logging
     store = _prep_store()
