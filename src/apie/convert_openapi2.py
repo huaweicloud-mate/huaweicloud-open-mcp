@@ -401,17 +401,8 @@ def _auth_exempt(product: str, api: str, exempt: frozenset[tuple[str, str]]) -> 
     return (p, "*") in exempt or (p, a) in exempt
 
 
-def demote_auth_headers(doc: dict[str, Any], product: str, api: str,
-                        policy: AuthDemotePolicy | None = None) -> dict[str, Any]:
-    """认证头参数 required 降级（幂等 in-place，finalize 同 idiom）。
-
-    覆盖 doc-global parameters（dict/list 两形）、path 级、op 级三处；
-    in=header 且名字 casefold 命中 AUTH_HEADER_NAMES 且 required 真值才改写。
-    豁免命中（产品级或精确 API）时整 doc 保持原样。
-    """
-    policy = policy or AuthDemotePolicy()
-    if not policy.enabled or _auth_exempt(product, api, policy.exempt):
-        return doc
+def _iter_header_params(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """header required 降级共用的参数声明遍历（doc-global/path/op 三处）。"""
     groups: list[dict[str, Any]] = []
     params = doc.get("parameters")
     if isinstance(params, dict):
@@ -427,7 +418,21 @@ def demote_auth_headers(doc: dict[str, Any], product: str, api: str,
             if isinstance(op, dict):
                 groups.extend(p for p in (op.get("parameters") or [])
                               if isinstance(p, dict))
-    for p in groups:
+    return groups
+
+
+def demote_auth_headers(doc: dict[str, Any], product: str, api: str,
+                        policy: AuthDemotePolicy | None = None) -> dict[str, Any]:
+    """认证头参数 required 降级（幂等 in-place，finalize 同 idiom）。
+
+    覆盖 doc-global parameters（dict/list 两形）、path 级、op 级三处；
+    in=header 且名字 casefold 命中 AUTH_HEADER_NAMES 且 required 真值才改写。
+    豁免命中（产品级或精确 API）时整 doc 保持原样。
+    """
+    policy = policy or AuthDemotePolicy()
+    if not policy.enabled or _auth_exempt(product, api, policy.exempt):
+        return doc
+    for p in _iter_header_params(doc):
         if p.get("in") != "header":
             continue
         name = p.get("name")
@@ -443,22 +448,7 @@ def demote_gateway_supplied_headers(doc: dict[str, Any]) -> dict[str, Any]:
     ref 形已在 _resolve_param_ref 中按历史语义丢弃。该降级独立于认证头
     策略 AuthDemotePolicy。
     """
-    groups: list[dict[str, Any]] = []
-    params = doc.get("parameters")
-    if isinstance(params, dict):
-        groups.extend(p for p in params.values() if isinstance(p, dict))
-    elif isinstance(params, list):
-        groups.extend(p for p in params if isinstance(p, dict))
-    for path_item in (doc.get("paths") or {}).values():
-        if not isinstance(path_item, dict):
-            continue
-        groups.extend(p for p in (path_item.get("parameters") or [])
-                      if isinstance(p, dict))
-        for op in path_item.values():
-            if isinstance(op, dict):
-                groups.extend(p for p in (op.get("parameters") or [])
-                              if isinstance(p, dict))
-    for p in groups:
+    for p in _iter_header_params(doc):
         if (p.get("in") == "header"
                 and is_gateway_supplied_header(p.get("name"))
                 and p.get("required")):
